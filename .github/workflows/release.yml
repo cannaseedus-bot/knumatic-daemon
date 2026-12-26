@@ -1,0 +1,99 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure cmake
+        run: |
+          cmake -S . -B build `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Locate binary
+        id: locate
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse build -Filter knumatic-daemon.exe |
+                 Select-Object -First 1
+          if (-not $exe) { throw "knumatic-daemon.exe not found after build" }
+          Write-Output "path=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+          Write-Output "Found: $($exe.FullName)"
+
+      - name: Resolve tag
+        id: tag
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $t = "${{ github.event.inputs.tag }}"
+          } else {
+            $t = "${{ github.ref_name }}"
+          }
+          Write-Output "name=$t" >> $env:GITHUB_OUTPUT
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $dir = "dist"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item "${{ steps.locate.outputs.path }}" "$dir\knumatic-daemon.exe"
+          # Include usage note alongside the binary
+          @"
+knumatic-daemon ${{ steps.tag.outputs.name }} — Windows x64
+
+Usage:
+  knumatic-daemon.exe --knumatic-corpus --http 9032
+  knumatic-daemon.exe --aiml-corpus your-corpus.jsonl --http 9032
+  knumatic-daemon.exe --chat "create agent for gameday"
+
+Built without OpenCL (CPU-only). GPU attention kernels require
+OpenCL at build time — see CMakeLists.txt for details.
+"@ | Out-File "$dir\README.txt" -Encoding utf8
+          Compress-Archive -Path "$dir\*" `
+            -DestinationPath "knumatic-daemon-${{ steps.tag.outputs.name }}-win-x64.zip"
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: knumatic-daemon ${{ steps.tag.outputs.name }}
+          body: |
+            ## knumatic-daemon ${{ steps.tag.outputs.name }}
+
+            Windows x64 build of the KNUMATIC Workflow Daemon.
+
+            **Endpoints (default)**
+            - Worker / HTTP API: `http://localhost:9032`
+            - Advisor: `http://localhost:9035`
+
+            **Quick start**
+            ```
+            knumatic-daemon.exe --knumatic-corpus --http 9032
+            ```
+
+            **Notes**
+            - CPU-only build (OpenCL GPU kernels not included in CI binary)
+            - Requires no runtime dependencies beyond the exe
+          files: knumatic-daemon-${{ steps.tag.outputs.name }}-win-x64.zip
+          draft: false
+          prerelease: ${{ contains(steps.tag.outputs.name, '-') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
