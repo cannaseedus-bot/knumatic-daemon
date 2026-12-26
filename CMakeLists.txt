@@ -4,6 +4,18 @@ project(knumatic_daemon VERSION 0.2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# ── nlohmann/json ─────────────────────────────────────────────────────────
+include(FetchContent)
+FetchContent_Declare(
+    nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG        v3.11.3
+    GIT_SHALLOW    TRUE
+)
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+set(JSON_Install   OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(nlohmann_json)
+
 # ── Sources ───────────────────────────────────────────────────────────────
 file(GLOB_RECURSE DAEMON_SOURCES "src/*.cpp")
 list(FILTER DAEMON_SOURCES EXCLUDE REGEX ".*_cli\\.cpp$")
@@ -33,7 +45,7 @@ endif()
 
 # ── Threads ───────────────────────────────────────────────────────────────
 find_package(Threads REQUIRED)
-target_link_libraries(knumatic-daemon PRIVATE Threads::Threads)
+target_link_libraries(knumatic-daemon PRIVATE Threads::Threads nlohmann_json::nlohmann_json)
 
 # ── Install ───────────────────────────────────────────────────────────────
 install(TARGETS knumatic-daemon DESTINATION bin)
