@@ -176,11 +176,37 @@ std::string extract_think(const std::string& response, std::string* remaining) {
     return think_content;
 }
 
-std::optional<std::vector<float>> embed_encode(const std::string& /*text*/, std::string* error) {
-    // Placeholder: vector lane integration is pending.
-    // Will route to POST /api/vector/lane with lane="embed" once the lane is wired.
-    if (error) *error = "embed: vector lane not wired (pending implementation)";
-    return std::nullopt;
+std::optional<std::vector<float>> embed_encode(const std::string& text, std::string* error) {
+    // Routes to Ollama POST /api/embed — same seam as model_call().
+    // The vector lane (XCFE-gated, stdin-only) is not the right path here: retrieval
+    // is not an admission event. If a future deployment policy requires XCFE admission,
+    // the change is inside this function; call sites are unaffected.
+    ModelConfig cfg = default_config();
+    try {
+        const Json body = {{"model", cfg.model}, {"input", text}};
+        const auto raw = http_post(cfg.host, cfg.port, "/api/embed",
+                                   body.dump(), cfg.timeout_ms);
+        const auto resp = Json::parse(raw);
+        if (!resp.contains("embeddings") || !resp["embeddings"].is_array() || resp["embeddings"].empty())
+            throw std::runtime_error("no embeddings in Ollama response");
+        const auto& vec = resp["embeddings"][0];
+        if (!vec.is_array() || vec.empty())
+            throw std::runtime_error("empty embedding vector in Ollama response");
+
+        // Emit local audit record — same fields a XCFE binding record would need.
+        const std::size_t text_hash = std::hash<std::string>{}(text);
+        std::fprintf(stderr, "{\"embed_audit\":{\"text_hash\":\"%zx\",\"model\":\"%s\","
+                     "\"dim\":%zu,\"source\":\"embed_tag\"}}\n",
+                     text_hash, cfg.model.c_str(), static_cast<std::size_t>(vec.size()));
+
+        std::vector<float> result;
+        result.reserve(vec.size());
+        for (const auto& v : vec) result.push_back(v.get<float>());
+        return result;
+    } catch (const std::exception& ex) {
+        if (error) *error = std::string("embed: ") + ex.what();
+        return std::nullopt;  // explicit failure — never a silent zero vector
+    }
 }
 
 } // namespace micronaut::jml

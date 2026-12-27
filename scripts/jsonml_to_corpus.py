@@ -16,9 +16,14 @@ Usage:
     {"@think": items}         → {"tag":"think","content":[...]}
     {"@set": "name", ...}     → {"tag":"set","attrs":{"name":"name"},"content":[...]}
     {"@get": "name"}          → {"tag":"get","attrs":{"name":"name"},"content":[]}
+
+Gravity well options:
+    python scripts/jsonml_to_corpus.py --gravity-wells              # compute 6 C6-phase centroid wells (requires Ollama)
+    python scripts/jsonml_to_corpus.py --gravity-wells --embed-model nomic-embed-text:latest
 """
 import json, struct, sys, os, argparse
 from pathlib import Path
+import urllib.request, urllib.error
 
 SCHEMA = "micronaut.aiml.corpus.v2"
 KIND_MANIFEST = "micronaut.aiml.manifest.v1"
@@ -163,23 +168,64 @@ def write_jsonl(out_path, source_name, categories):
     print(f"  Wrote JSONL: {out_path} ({len(categories)} categories)")
 
 
+C6_PHASE_REPS = [
+    ("pop",  "Pop",  "ping status survey list discover overview"),
+    ("wo",   "Wo",   "gather research grammar fetch reference collect"),
+    ("yax",  "Yax",  "create build propose plan canvas workflow construct"),
+    ("sek",  "Sek",  "run execute deploy transform commit dispatch fire"),
+    ("chen", "Chen", "evaluate compare check validate measure score assess"),
+    ("xul",  "Xul",  "complete close output consolidate finalize deliver"),
+]
+
+
+def compute_gravity_wells(model: str, host: str, port: int) -> list[dict]:
+    """
+    Embed the 6 C6-phase representative phrases via Ollama /api/embed.
+    Returns a list of well dicts: {id, phase, centroid: [float...]}.
+    Wells with failed embeddings are silently skipped.
+    """
+    wells = []
+    for id_, phase, rep_text in C6_PHASE_REPS:
+        url = f"http://{host}:{port}/api/embed"
+        body = json.dumps({"model": model, "input": rep_text}).encode()
+        req = urllib.request.Request(url, data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+                centroid = data["embeddings"][0]
+                wells.append({"id": id_, "phase": phase, "centroid": centroid})
+                print(f"  Well {phase:5s}: dim={len(centroid)}")
+        except urllib.error.URLError as e:
+            print(f"  Warning: Ollama unavailable for well {phase}: {e}", file=sys.stderr)
+            break  # stop if unreachable — partial wells are misleading
+        except (KeyError, IndexError, json.JSONDecodeError) as e:
+            print(f"  Warning: failed to parse embed response for well {phase}: {e}", file=sys.stderr)
+    return wells
+
+
 def _gguf_string(s):
     """Encode a GGUF string: uint64 length + UTF-8 bytes."""
     b = s.encode("utf-8")
     return struct.pack("<Q", len(b)) + b
 
 
-def write_gguf(out_path, source_name, categories):
+def write_gguf(out_path, source_name, categories, wells=None):
     """
     Write micronaut.aiml.corpus.v2 GGUF.
 
-    Layout:
-        magic(4) version(u32) tensor_count(u64) metadata_count(u64)
-        metadata: key="micronaut.aiml.schema" type=8(string) value="micronaut.aiml.corpus.v2"
-        tensor_header: name="aiml.corpus_json" dims=1 shape=[N] type=24(I8) offset=0
-        [alignment padding to 32]
-        tensor data: N bytes of JSON
+    Tensor 1 — aiml.corpus_json (I8 blob, always present):
+        JSON: {schema, source_count, category_count, sources, categories}
+
+    Tensor 2 — aiml.gravity_wells (I8 blob, present only when wells is non-empty):
+        JSON: {schema:"aiml.gravity_wells.v1", dim:DIM, wells:[{id, phase, centroid:[f...]}]}
+        Each centroid is a float[] of Ollama embedding dimension.
+        C++ loader: read_gguf_named_tensor_bytes(path, "aiml.gravity_wells") → parse JSON.
     """
+    alignment = 32
+    wells = wells or []
+    has_wells = len(wells) > 0
+
     corpus_obj = {
         "schema": SCHEMA,
         "source_count": 1,
@@ -188,28 +234,60 @@ def write_gguf(out_path, source_name, categories):
         "categories": categories,
     }
     corpus_json = json.dumps(corpus_obj, separators=(",", ":")).encode("utf-8")
-    N = len(corpus_json)
+    N_corpus = len(corpus_json)
 
-    # --- build header bytes ---
+    if has_wells:
+        dim = len(wells[0]["centroid"])
+        wells_obj = {
+            "schema": "aiml.gravity_wells.v1",
+            "dim": dim,
+            "wells": [{"id": w["id"], "phase": w["phase"], "centroid": w["centroid"]}
+                      for w in wells],
+        }
+        wells_json = json.dumps(wells_obj, separators=(",", ":")).encode("utf-8")
+        N_wells = len(wells_json)
+        # Corpus data is padded to alignment before wells data begins
+        corpus_padded = N_corpus + ((-N_corpus) % alignment)
+    else:
+        wells_json = b""
+        N_wells = 0
+        corpus_padded = N_corpus  # no second tensor, no padding needed
+
+    tensor_count = 2 if has_wells else 1
+    metadata_count = 2 if has_wells else 1
+
     header = b"GGUF"
-    header += struct.pack("<I", 3)             # version = 3
-    header += struct.pack("<Q", 1)             # tensor_count = 1
-    header += struct.pack("<Q", 1)             # metadata_count = 1
+    header += struct.pack("<I", 3)              # version = 3
+    header += struct.pack("<Q", tensor_count)
+    header += struct.pack("<Q", metadata_count)
 
-    # metadata key="micronaut.aiml.schema" type=8 value="micronaut.aiml.corpus.v2"
+    # Metadata 1: schema
     header += _gguf_string("micronaut.aiml.schema")
-    header += struct.pack("<I", 8)             # type = string
+    header += struct.pack("<I", 8)              # type = string
     header += _gguf_string(SCHEMA)
 
-    # tensor header: name, ndims, shape, type, offset
-    header += _gguf_string("aiml.corpus_json")
-    header += struct.pack("<I", 1)             # 1 dimension
-    header += struct.pack("<Q", N)             # shape[0] = N bytes
-    header += struct.pack("<I", 24)            # type = I8 (byte)
-    header += struct.pack("<Q", 0)             # data offset from data_start = 0
+    if has_wells:
+        # Metadata 2: gravity_wells dim (uint32)
+        header += _gguf_string("aiml.gravity_wells.dim")
+        header += struct.pack("<I", 4)          # type = uint32
+        header += struct.pack("<I", dim)
 
-    # pad header to 32-byte alignment
-    alignment = 32
+    # Tensor 1: aiml.corpus_json
+    header += _gguf_string("aiml.corpus_json")
+    header += struct.pack("<I", 1)              # 1 dimension
+    header += struct.pack("<Q", N_corpus)       # shape[0] = byte count
+    header += struct.pack("<I", 24)             # type = I8
+    header += struct.pack("<Q", 0)              # offset 0
+
+    if has_wells:
+        # Tensor 2: aiml.gravity_wells — offset immediately after aligned corpus
+        header += _gguf_string("aiml.gravity_wells")
+        header += struct.pack("<I", 1)
+        header += struct.pack("<Q", N_wells)
+        header += struct.pack("<I", 24)         # type = I8
+        header += struct.pack("<Q", corpus_padded)
+
+    # Pad header to alignment
     pad_len = (alignment - (len(header) % alignment)) % alignment
     header += b"\x00" * pad_len
 
@@ -217,16 +295,30 @@ def write_gguf(out_path, source_name, categories):
     with open(out_path, "wb") as f:
         f.write(header)
         f.write(corpus_json)
-    print(f"  Wrote GGUF:  {out_path} ({N} bytes JSON, {len(header) + N} bytes total)")
+        if has_wells:
+            f.write(b"\x00" * (corpus_padded - N_corpus))  # alignment pad
+            f.write(wells_json)
+
+    total = len(header) + corpus_padded + N_wells if has_wells else len(header) + N_corpus
+    well_note = f", {len(wells)} gravity wells (dim={dim})" if has_wells else ""
+    print(f"  Wrote GGUF:  {out_path} ({N_corpus} bytes corpus{well_note}, {total} bytes total)")
 
 
 def main():
     p = argparse.ArgumentParser(description="Convert JsonML @category JSONL to micronaut.aiml.corpus.v2")
-    p.add_argument("--src",       default=None, help="Source JSONL file (default: src/knumatic-workflow.aiml.jsonl)")
-    p.add_argument("--out-jsonl", default=None, help="Output JSONL path (default: build/alice.aiml.jsonl)")
-    p.add_argument("--out-gguf",  default=None, help="Output GGUF path  (default: build/alice.aiml.gguf)")
-    p.add_argument("--jsonl-only", action="store_true", help="Skip GGUF output")
-    p.add_argument("--gguf-only",  action="store_true", help="Skip JSONL output")
+    p.add_argument("--src",          default=None, help="Source JSONL file (default: src/knumatic-workflow.aiml.jsonl)")
+    p.add_argument("--out-jsonl",    default=None, help="Output JSONL path (default: build/alice.aiml.jsonl)")
+    p.add_argument("--out-gguf",     default=None, help="Output GGUF path  (default: build/alice.aiml.gguf)")
+    p.add_argument("--jsonl-only",   action="store_true", help="Skip GGUF output")
+    p.add_argument("--gguf-only",    action="store_true", help="Skip JSONL output")
+    p.add_argument("--gravity-wells", action="store_true",
+                   help="Compute 6 C6-phase centroid wells via Ollama and pack into GGUF as aiml.gravity_wells tensor")
+    p.add_argument("--embed-model",  default=os.getenv("MICRONAUT_JML_MODEL", "gemma2:2b"),
+                   help="Ollama model for embedding gravity wells (default: MICRONAUT_JML_MODEL or gemma2:2b)")
+    p.add_argument("--embed-host",   default=os.getenv("MICRONAUT_JML_HOST", "localhost"),
+                   help="Ollama host (default: MICRONAUT_JML_HOST or localhost)")
+    p.add_argument("--embed-port",   type=int, default=int(os.getenv("MICRONAUT_JML_PORT", "17882")),
+                   help="Ollama port (default: MICRONAUT_JML_PORT or 17882)")
     args = p.parse_args()
 
     # Resolve paths relative to this script's parent (repo root)
@@ -239,10 +331,16 @@ def main():
     source_name, categories = convert_source(src_path)
     print(f"  Loaded {len(categories)} categories from '{source_name}'")
 
+    wells = []
+    if args.gravity_wells and not args.jsonl_only:
+        print(f"  Computing gravity wells via {args.embed_model} @ {args.embed_host}:{args.embed_port}")
+        wells = compute_gravity_wells(args.embed_model, args.embed_host, args.embed_port)
+        print(f"  Computed {len(wells)}/6 C6-phase wells")
+
     if not args.gguf_only:
         write_jsonl(str(out_jsonl), source_name, categories)
     if not args.jsonl_only:
-        write_gguf(str(out_gguf), source_name, categories)
+        write_gguf(str(out_gguf), source_name, categories, wells=wells)
 
     print("Done.")
 

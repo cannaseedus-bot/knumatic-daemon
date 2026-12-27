@@ -23,8 +23,9 @@
 namespace micronaut {
 namespace {
 using Json = nlohmann::json;
-constexpr const char* kSchema = "micronaut.aiml.corpus.v2";
-constexpr const char* kTensor = "aiml.corpus_json";
+constexpr const char* kSchema       = "micronaut.aiml.corpus.v2";
+constexpr const char* kTensor      = "aiml.corpus_json";
+constexpr const char* kWellsTensor = "aiml.gravity_wells";
 constexpr const char* kJsonlManifest = "micronaut.aiml.manifest.v1";
 constexpr const char* kJsonlSource = "micronaut.aiml.source.v1";
 constexpr const char* kJsonlCategory = "micronaut.aiml.category.v1";
@@ -123,6 +124,103 @@ struct TensorDescriptor {
     std::uint64_t offset = 0;
     std::uint32_t type = 0;
 };
+
+// --- EmbedIndex: in-memory cosine similarity index seeded from aiml.gravity_wells ------
+// Each entry is a {label, float_vector} pair. Labels are "id:phase" strings from the
+// GGUF wells JSON. query() returns the best-matching label for a given query embedding.
+struct EmbedEntry { std::string label; std::vector<float> vec; };
+
+class EmbedIndex {
+public:
+    void load_from_json(const Json& j) {
+        entries_.clear();
+        if (!j.contains("wells") || !j["wells"].is_array()) return;
+        for (const auto& w : j["wells"]) {
+            if (!w.contains("centroid") || !w["centroid"].is_array()) continue;
+            EmbedEntry e;
+            e.label = w.value("id", "") + ":" + w.value("phase", "");
+            for (const auto& v : w["centroid"]) e.vec.push_back(v.get<float>());
+            if (!e.vec.empty()) entries_.push_back(std::move(e));
+        }
+    }
+
+    // Returns {label, score} of the best cosine match, or {"", -1} when empty.
+    std::pair<std::string, float> top1(const std::vector<float>& q) const {
+        if (entries_.empty() || q.empty()) return {"", -1.0f};
+        std::string best; float best_score = -2.0f;
+        for (const auto& e : entries_) {
+            if (e.vec.size() != q.size()) continue;
+            float dot = 0.0f, an = 0.0f, bn = 0.0f;
+            for (std::size_t i = 0; i < q.size(); ++i) {
+                dot += q[i] * e.vec[i];
+                an  += q[i] * q[i];
+                bn  += e.vec[i] * e.vec[i];
+            }
+            const float denom = std::sqrt(an) * std::sqrt(bn);
+            const float score = denom > 1e-8f ? dot / denom : 0.0f;
+            if (score > best_score) { best_score = score; best = e.label; }
+        }
+        return {best, best_score};
+    }
+
+    bool empty() const { return entries_.empty(); }
+
+private:
+    std::vector<EmbedEntry> entries_;
+};
+
+static EmbedIndex& embed_index() { static EmbedIndex idx; return idx; }
+
+// Read any named I8 tensor from a GGUF file and return its bytes as a string.
+// Returns nullopt when the tensor is absent, too large, or if the GGUF is malformed.
+// Used to load aiml.gravity_wells without touching the corpus-loading path.
+std::optional<std::string> read_gguf_named_tensor_bytes(const std::string& path,
+                                                         const char* target) {
+    try {
+        GGUFInput in(path);
+        char magic[4]{};
+        in.exact(magic, sizeof(magic));
+        if (std::string(magic, sizeof(magic)) != "GGUF") return std::nullopt;
+        const auto version = in.little<std::uint32_t>();
+        if (version < 2 || version > 3) return std::nullopt;
+        const auto tensor_count = in.little<std::uint64_t>();
+        const auto metadata_count = in.little<std::uint64_t>();
+        if (tensor_count > 100000 || metadata_count > 100000) return std::nullopt;
+        std::uint32_t alignment = 32;
+        for (std::uint64_t i = 0; i < metadata_count; ++i) {
+            const auto key = in.string();
+            const auto type = in.little<std::uint32_t>();
+            if (key == "general.alignment" && type == 4) alignment = in.little<std::uint32_t>();
+            else skip_gguf_value(in, type);
+        }
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > 4096)
+            return std::nullopt;
+        TensorDescriptor found;
+        for (std::uint64_t i = 0; i < tensor_count; ++i) {
+            const auto name = in.string();
+            const auto dims = in.little<std::uint32_t>();
+            if (dims == 0 || dims > 4) return std::nullopt;
+            std::uint64_t elements = 1;
+            for (std::uint32_t d = 0; d < dims; ++d) {
+                const auto sz = in.little<std::uint64_t>();
+                elements = sz == 0 ? 0 : elements * sz;
+            }
+            const auto type   = in.little<std::uint32_t>();
+            const auto offset = in.little<std::uint64_t>();
+            if (name == target && type == 24 && elements > 0 && elements <= kMaxCorpusBytes)
+                found = {name, elements, offset, type};
+        }
+        if (found.name.empty()) return std::nullopt;
+        const auto header_end = in.tell();
+        const auto data_start = ((header_end + alignment - 1) / alignment) * alignment;
+        if (data_start + found.offset + found.bytes > in.file_size) return std::nullopt;
+        in.in.seekg(static_cast<std::streamoff>(data_start + found.offset), std::ios::beg);
+        if (!in.in) return std::nullopt;
+        std::string data(static_cast<std::size_t>(found.bytes), '\0');
+        in.exact(data.data(), data.size());
+        return data;
+    } catch (...) { return std::nullopt; }
+}
 
 Json read_corpus_tensor(const std::string& path) {
     GGUFInput in(path);
@@ -689,14 +787,24 @@ private:
             }
             return {};
         }
-        // <embed name="v">text</embed> — gemma2 vector encoding (placeholder).
-        // On success: stores vector ref in session predicate "v:vec". Returns empty string.
+        // <embed name="v">text</embed> — encode text via Ollama /api/embed, cosine-search
+        // the gravity-well index, store the matched well label in session predicate "v:context".
+        // If the index is empty or Ollama unavailable: no-op (never fails the template).
         if (tag == "embed") {
             const auto text = render_content(node, session, match, depth, false);
             if (suppress || text.empty()) return {};
-            const auto name = attr(node, "name");
-            std::string err;
-            (void) jml::embed_encode(text, &err); // placeholder — returns nullopt
+            const auto name = attr(node, "name", "embed");
+            if (!embed_index().empty()) {
+                std::string err;
+                const auto vec = jml::embed_encode(text, &err);
+                if (vec) {
+                    const auto [label, score] = embed_index().top1(*vec);
+                    if (!label.empty()) {
+                        session.predicates[name + ":context"] = label;
+                        session.predicates[name + ":score"]   = std::to_string(score);
+                    }
+                }
+            }
             return {};
         }
         return render_content(node, session, match, depth, suppress);
@@ -799,6 +907,17 @@ bool aiml_runtime_ensure_loaded(std::string* error) {
             engine_error_code() = kCodeCorpusUnavailable;
             if (error) *error = engine_load_error();
             return false;
+        }
+        // Seed the embed index from the aiml.gravity_wells tensor if present.
+        // Best-effort: a missing or malformed tensor is not a startup failure.
+        if (path.size() > 5 && path.substr(path.size() - 5) == ".gguf") {
+            const auto wells_bytes = read_gguf_named_tensor_bytes(path, kWellsTensor);
+            if (wells_bytes) {
+                try {
+                    const auto wells_json = Json::parse(*wells_bytes);
+                    embed_index().load_from_json(wells_json);
+                } catch (...) {}  // malformed wells tensor: skip silently
+            }
         }
         // The category plan is authoritative for the srai contract whenever a
         // contract sidecar is present. A plan the runtime cannot honour is a

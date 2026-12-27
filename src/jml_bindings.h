@@ -39,8 +39,11 @@ std::optional<std::string> model_call(const std::string& prompt,
 // If no <think> block is found, returns empty and sets *remaining = response.
 std::string extract_think(const std::string& response, std::string* remaining = nullptr);
 
-// Encode text as a float vector via the vector lane (placeholder implementation).
-// Returns nullopt with error "embed: vector lane not wired" until the lane is bridged.
+// Encode text as a float vector via Ollama /api/embed.
+// Returns the embedding vector, or nullopt on error (never a zero vector).
+// On success, writes a local audit record to stderr:
+//   {"embed_audit":{"text_hash":"<hex>","model":"...","dim":N,"source":"embed_tag"}}
+// This record is the seed for a future XCFE binding record if admission is ever required.
 std::optional<std::vector<float>> embed_encode(const std::string& text,
                                                std::string* error = nullptr);
 
