@@ -1,5 +1,6 @@
 #include "aiml_runtime.h"
 #include "category_plan_contract.h"
+#include "jml_bindings.h"
 
 #include <nlohmann/json.hpp>
 
@@ -476,6 +477,39 @@ public:
     void apply_category_plan(const category_plan::Contract& contract) { plan = contract; }
     const category_plan::Contract& category_plan_contract() const { return plan; }
 
+    // Load a pre-built corpus JSON without reading a file.
+    // Used by aiml_runtime_load_domain to inject domain rules directly.
+    void install(Json loaded) {
+        if (!loaded.contains("sources") || !loaded["sources"].is_array()) throw std::runtime_error("corpus sources missing");
+        if (!loaded.contains("categories") || !loaded["categories"].is_array()) throw std::runtime_error("corpus categories missing");
+        if (loaded.value("category_count", std::size_t{}) != loaded["categories"].size()) throw std::runtime_error("category count mismatch");
+        corpus = std::move(loaded);
+        if (corpus.value("source_count", std::size_t{}) != corpus["sources"].size()) throw std::runtime_error("source count mismatch");
+        categories.clear(); wildcard_categories.clear(); by_first.clear();
+        std::size_t ordinal = 0;
+        for (const auto& category : corpus["categories"]) {
+            if (!category.is_object() || !category.contains("pattern") || !category["pattern"].is_string() ||
+                !category.contains("nodes") || !category["nodes"].is_array()) {
+                throw std::runtime_error("category record is malformed");
+            }
+            const auto normalized = normalize_pattern(category["pattern"].get<std::string>());
+            const auto pattern_words = words(normalized);
+            const bool has_template = std::any_of(category["nodes"].begin(), category["nodes"].end(),
+                [](const Json& node) { return node.is_object() && node.value("tag", std::string{}) == "template"; });
+            if (pattern_words.empty() || !has_template) { ++ordinal; continue; }
+            const auto* ptr = &category;
+            categories.push_back({ptr, ordinal++, pattern_score(normalized)});
+        }
+        for (const auto& candidate : categories) {
+            const auto first = words(normalize_pattern(candidate.category->at("pattern").get<std::string>())).front();
+            if (first == "*" || first == "_") wildcard_categories.push_back(&candidate);
+            else by_first[first].push_back(&candidate);
+        }
+        loaded_path = "knumatic://domain";
+        ready = true;
+        sessions.clear();
+    }
+
 private:
     struct Candidate { const Json* category; std::size_t ordinal; int score; };
     Json corpus;
@@ -628,6 +662,43 @@ private:
             return content;
         }
         if (tag == "learn") return {}; // corpus is immutable; <learn> cannot mutate active rules.
+        // JsonML model/think/embed bindings (jml_bindings.h).
+        // <model>prompt</model> — LLM generation via Ollama; non-deterministic.
+        if (tag == "model") {
+            const auto prompt = render_content(node, session, match, depth, false);
+            if (suppress || prompt.empty()) return {};
+            std::string err;
+            const auto result = jml::model_call(prompt, {}, &err);
+            return result ? *result : std::string{};
+        }
+        // <think name="t">prompt</think> — Qwen chain-of-thought capture.
+        // Stores <think>...</think> content in session predicate "t" and plain text in "t:text".
+        // Returns empty string (side effect only, like AIML <think>).
+        if (tag == "think") {
+            const auto prompt = render_content(node, session, match, depth, false);
+            if (suppress || prompt.empty()) return {};
+            const auto name = attr(node, "name", "think");
+            std::string err;
+            const auto result = jml::model_call(prompt, {}, &err);
+            if (!result) return {};
+            std::string remaining;
+            const auto thinking = jml::extract_think(*result, &remaining);
+            if (!name.empty()) {
+                session.predicates[name]           = thinking;
+                session.predicates[name + ":text"] = remaining;
+            }
+            return {};
+        }
+        // <embed name="v">text</embed> — gemma2 vector encoding (placeholder).
+        // On success: stores vector ref in session predicate "v:vec". Returns empty string.
+        if (tag == "embed") {
+            const auto text = render_content(node, session, match, depth, false);
+            if (suppress || text.empty()) return {};
+            const auto name = attr(node, "name");
+            std::string err;
+            (void) jml::embed_encode(text, &err); // placeholder — returns nullopt
+            return {};
+        }
         return render_content(node, session, match, depth, suppress);
     }
 
@@ -832,6 +903,72 @@ std::size_t aiml_runtime_srai_depth_bound() {
 std::string aiml_runtime_category_plan_hash() {
     std::lock_guard<std::mutex> lock(engine_mutex());
     return engine().category_plan_contract().plan_hash;
+}
+
+bool aiml_runtime_load_domain(kuhl::DomainManifest domain, std::string* error) {
+    std::lock_guard<std::mutex> lock(engine_mutex());
+    try {
+        // Helper: parse an ELIZA reassembly string into AIML content nodes.
+        // '1', '2', etc. in the string become <star index="N"/> nodes.
+        auto parse_reassembly = [](const std::string& s) -> Json {
+            Json content = Json::array();
+            std::string text;
+            for (std::size_t i = 0; i < s.size(); ++i) {
+                if (s[i] == '\'' && i + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[i + 1]))) {
+                    std::size_t j = i + 1;
+                    while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
+                    if (j < s.size() && s[j] == '\'') {
+                        if (!text.empty()) { content.push_back(text); text.clear(); }
+                        content.push_back(Json{{"tag","star"},{"attrs",{{"index",s.substr(i+1,j-i-1)}}},{"content",Json::array()}});
+                        i = j;
+                        continue;
+                    }
+                }
+                text += s[i];
+            }
+            if (!text.empty()) content.push_back(text);
+            return content;
+        };
+
+        Json categories = Json::array();
+        for (const auto& rule : domain.rules) {
+            if (rule.reassembly.empty()) continue;
+            const std::string pat = rule.kind == kuhl::RuleKind::XNone ? std::string("*") : rule.pattern;
+            if (pat.empty()) continue;
+
+            Json tmpl_content;
+            if (rule.reassembly.size() == 1) {
+                tmpl_content = parse_reassembly(rule.reassembly[0]);
+            } else {
+                Json lis = Json::array();
+                for (const auto& r : rule.reassembly)
+                    lis.push_back(Json{{"tag","li"},{"content",parse_reassembly(r)}});
+                tmpl_content = Json::array({Json{{"tag","random"},{"content",std::move(lis)}}});
+            }
+            categories.push_back(Json{
+                {"pattern", pat},
+                {"nodes", Json::array({Json{{"tag","template"},{"content",std::move(tmpl_content)}}})}
+            });
+        }
+
+        Json corpus_json = {
+            {"schema", kSchema},
+            {"source_count", std::size_t{1}},
+            {"category_count", categories.size()},
+            {"sources", Json::array({Json{{"path", domain.domain}, {"text", ""}}})},
+            {"categories", std::move(categories)}
+        };
+
+        engine().install(std::move(corpus_json));
+        engine_load_error().clear();
+        engine_error_code().clear();
+        return true;
+    } catch (const std::exception& ex) {
+        engine_load_error() = ex.what();
+        engine_error_code() = kCodeCorpusUnavailable;
+        if (error) *error = ex.what();
+        return false;
+    }
 }
 
 } // namespace micronaut
